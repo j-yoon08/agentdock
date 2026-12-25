@@ -19,8 +19,14 @@ const MIME = {
 
 export function createServer({ statePath } = {}) {
   return http.createServer((req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
     setSecurityHeaders(res);
+    let url;
+    try {
+      // The Host header is untrusted and unused, so it must not take part in parsing.
+      url = new URL(req.url, 'http://127.0.0.1');
+    } catch {
+      return json(res, 400, { error: 'bad request' });
+    }
 
     if (req.method !== 'GET' && url.pathname.startsWith('/api/')) {
       return json(res, 405, {
@@ -46,7 +52,8 @@ export function createServer({ statePath } = {}) {
       }
       return serveStatic(url.pathname, res);
     } catch (error) {
-      return json(res, 500, { error: 'internal error', message: error.message });
+      console.error(error);
+      return json(res, 500, { error: 'internal error' });
     }
   });
 }
@@ -54,7 +61,7 @@ export function createServer({ statePath } = {}) {
 function serveStatic(pathname, res) {
   const cleanPath = pathname === '/' ? '/index.html' : pathname;
   const filePath = path.normalize(path.join(PUBLIC_DIR, cleanPath));
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
     return json(res, 403, { error: 'forbidden' });
   }
   if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
