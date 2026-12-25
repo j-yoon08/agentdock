@@ -8,6 +8,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DEFAULT_PORT = Number(process.env.PORT || 4177);
+const BASE_URL = 'http://127.0.0.1';
+const ALLOWED_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.?$/i;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -19,8 +22,30 @@ const MIME = {
 
 export function createServer({ statePath } = {}) {
   return http.createServer((req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
     setSecurityHeaders(res);
+
+    const host = parseHostHeader(req.rawHeaders);
+    if (host === null) {
+      return json(res, 400, { error: 'bad request' });
+    }
+
+    if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url[1] === '/' || req.url[1] === '\\') {
+      return json(res, 400, { error: 'bad request' });
+    }
+
+    let url;
+    try {
+      url = new URL(req.url, BASE_URL);
+    } catch {
+      return json(res, 400, { error: 'bad request' });
+    }
+    if (url.origin !== BASE_URL) {
+      return json(res, 400, { error: 'bad request' });
+    }
+
+    if (!ALLOWED_HOSTS.has(host)) {
+      return json(res, 403, { error: 'forbidden' });
+    }
 
     if (req.method !== 'GET' && url.pathname.startsWith('/api/')) {
       return json(res, 405, {
@@ -46,23 +71,117 @@ export function createServer({ statePath } = {}) {
       }
       return serveStatic(url.pathname, res);
     } catch (error) {
-      return json(res, 500, { error: 'internal error', message: error.message });
+      console.error(error);
+      return json(res, 500, { error: 'internal error' });
     }
   });
 }
 
-function serveStatic(pathname, res) {
+function parseHostHeader(rawHeaders = []) {
+  const values = [];
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i].toLowerCase() === 'host') {
+      values.push(rawHeaders[i + 1]);
+    }
+  }
+  if (values.length !== 1 || !values[0]) {
+    return null;
+  }
+
+  const value = values[0];
+  let host;
+  let port;
+  if (value.startsWith('[')) {
+    const match = /^(\[[0-9a-fA-F:.]+\])(?::([0-9]+))?$/.exec(value);
+    if (!match) return null;
+    [, host, port] = match;
+  } else {
+    const match = /^([A-Za-z0-9.-]+)(?::([0-9]+))?$/.exec(value);
+    if (!match) return null;
+    [, host, port] = match;
+    if (!HOSTNAME_RE.test(host)) return null;
+  }
+
+  if (port !== undefined && (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535)) {
+    return null;
+  }
+
+  try {
+    new URL(`http://${host}`);
+  } catch {
+    return null;
+  }
+
+  return host.toLowerCase();
+}
+
+export function resolveStaticPath(pathname, publicDir = PUBLIC_DIR) {
+  const baseDir = path.resolve(publicDir);
+  const prefix = baseDir.endsWith(path.sep) ? baseDir : baseDir + path.sep;
   const cleanPath = pathname === '/' ? '/index.html' : pathname;
-  const filePath = path.normalize(path.join(PUBLIC_DIR, cleanPath));
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  const filePath = path.normalize(path.join(baseDir, cleanPath));
+  if (!filePath.startsWith(prefix)) {
+    return null;
+  }
+  return filePath;
+}
+
+function serveStatic(pathname, res) {
+  const filePath = resolveStaticPath(pathname);
+  if (!filePath) {
     return json(res, 403, { error: 'forbidden' });
   }
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+      return json(res, 404, { error: 'not found' });
+    }
+    throw error;
+  }
+  if (!stat.isFile()) {
     return json(res, 404, { error: 'not found' });
   }
   const ext = path.extname(filePath);
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-  fs.createReadStream(filePath).pipe(res);
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const stream = fs.createReadStream(filePath, { flags });
+  stream.on('open', (fd) => {
+    if (res.destroyed || res.writableEnded) {
+      stream.destroy();
+      return;
+    }
+    try {
+      if (typeof fd === 'number' && !fs.fstatSync(fd).isFile()) {
+        stream.destroy();
+        json(res, 404, { error: 'not found' });
+        return;
+      }
+    } catch (error) {
+      console.error(error);
+      stream.destroy();
+      json(res, 500, { error: 'internal error' });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    stream.pipe(res);
+  });
+  stream.on('error', (error) => {
+    console.error(error);
+    stream.destroy();
+    if (!res.headersSent) {
+      if (!res.destroyed && !res.writableEnded) {
+        json(res, 500, { error: 'internal error' });
+      }
+      return;
+    }
+    res.destroy();
+  });
+  res.on('close', () => {
+    if (!res.writableFinished) {
+      stream.destroy();
+    }
+  });
 }
 
 function json(res, status, body) {
